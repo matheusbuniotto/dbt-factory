@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start dbt-factory (kills previous instances first). FACTORY_MOCK=auto|1|0
+# Start dbt-factory (kills previous instances first). FACTORY_ENGINE=auto|mock|cli|sdk
 # usage: ./run.sh [--project PATH]   (or FACTORY_PROJECT=PATH ./run.sh); default: the bundled demo (projects/jaffle_shop)
 set -u
 while [ $# -gt 0 ]; do
@@ -11,16 +11,39 @@ while [ $# -gt 0 ]; do
   esac
 done
 cd "$(dirname "$0")" || exit 1; ROOT=$(pwd); export PATH="$HOME/.local/bin:$PATH"
-stop() {
-  pkill -f "$ROOT/.venv/bin/uvicorn main:app" ; pkill -f "uvicorn main:app --host 0.0.0.0 --port 8787"
-  pkill -f "$ROOT/frontend/node_modules/.bin/vite"; pkill -f "npm exec vite"
-  for port in 8787 5173 5174 5175; do
-    pids=$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
-    # shellcheck disable=SC2086  # $pids is a whitespace-separated list on purpose
-    [ -n "$pids" ] && kill $pids 2>/dev/null
+port_pids() {
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u
+  fi
+}
+ports_busy() {
+  local p
+  for p in 8787 5173; do
+    [ -n "$(port_pids "$p")" ] && return 0
   done
-  for _ in $(seq 20); do ss -ltnH '( sport = :8787 or sport = :5173 )' | grep -q . || return 0; sleep 0.5; done
-  echo "ports still busy; force killing"; ss -ltnpH '( sport = :8787 or sport = :5173 )' | grep -o 'pid=[0-9]*' | cut -d= -f2 | xargs -r kill -9
+  return 1
+}
+stop() {
+  pkill -f "$ROOT/.venv/bin/uvicorn main:app" 2>/dev/null || true
+  pkill -f "uvicorn main:app --host 0.0.0.0 --port 8787" 2>/dev/null || true
+  pkill -f "$ROOT/frontend/node_modules/.bin/vite" 2>/dev/null || true
+  pkill -f "npm exec vite" 2>/dev/null || true
+  local port pids
+  for port in 8787 5173 5174 5175; do
+    pids=$(port_pids "$port")
+    # shellcheck disable=SC2086  # $pids is a whitespace-separated list on purpose
+    [ -n "$pids" ] && kill $pids 2>/dev/null || true
+  done
+  for _ in $(seq 20); do ports_busy || return 0; sleep 0.5; done
+  echo "ports still busy; force killing"
+  for port in 8787 5173; do
+    pids=$(port_pids "$port")
+    # shellcheck disable=SC2086  # $pids is a whitespace-separated list on purpose
+    [ -n "$pids" ] && kill -9 $pids 2>/dev/null || true
+  done
 }
 stop
 (cd backend && nohup "$ROOT/.venv/bin/uvicorn" main:app --host 0.0.0.0 --port 8787 > "$ROOT/backend.log" 2>&1 &)
