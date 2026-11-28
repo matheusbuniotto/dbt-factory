@@ -55,9 +55,125 @@ def fanout(cwd):
 # ---------- pure ----------
 def test_parse_waivers():
     w = G.parse_waivers(
-        'x <waiver id="reconciles">new model, no prod</waiver> y <waiver id="row_count_delta">ok</waiver>'
+        'x <waiver id="reconciles">new model, no prod</waiver> '
+        '<waiver id="grain_unique">cannot waive</waiver> '
+        '<waiver id="dbt_compile">cannot waive</waiver> '
+        '<waiver id="dbt_build">cannot waive</waiver> '
+        'y <waiver id="row_count_delta">ok</waiver>'
     )
     assert set(w) == {"reconciles", "row_count_delta"} and "new model" in w["reconciles"]
+
+
+def test_grain_unique_cannot_be_waived(monkeypatch):
+    assert set(G.NON_WAIVABLE) == {"dbt_compile", "dbt_build", "grain_unique"}
+    fake_gate = {
+        "grain": ["order_id"],
+        "measures": ["amount"],
+        "checks": [
+            {"id": "grain_unique", "status": "fail", "detail": "duplicate order_id"},
+            {"id": "row_count_delta", "status": "fail", "detail": "+42% rows vs prod"},
+        ],
+    }
+    monkeypatch.setattr(Q, "data_quality_gate", lambda *a, **kw: fake_gate)
+    res = G.data_gates(
+        "fct_orders",
+        waivers={"grain_unique": "try to bypass", "row_count_delta": "expected backfill"},
+    )
+    by_id = {c["id"]: c for c in res["checks"]}
+    assert by_id["grain_unique"]["status"] == "fail"
+    assert by_id["row_count_delta"]["status"] == "waived"
+    assert res["passed"] is False
+    assert res["failed"] == ["grain_unique"]
+
+
+def test_atomic_save_and_cleanup(tmp_path, monkeypatch):
+    import json
+
+    import main
+
+    monkeypatch.setattr(main, "STATE", str(tmp_path))
+    main.save({"id": "atomic1", "status": "succeeded", "_lock": object()})
+    dst = tmp_path / "atomic1.json"
+    assert json.loads(dst.read_text(encoding="utf-8")) == {"id": "atomic1", "status": "succeeded"}
+    assert [p.name for p in tmp_path.iterdir()] == ["atomic1.json"]
+
+    # Failed serialization must leave the existing file intact and clean up temp files
+    with pytest.raises(TypeError):
+        main.save({"id": "atomic1", "status": "corrupt", "bad": object()})
+    assert json.loads(dst.read_text(encoding="utf-8")) == {"id": "atomic1", "status": "succeeded"}
+    assert [p.name for p in tmp_path.iterdir()] == ["atomic1.json"]
+
+
+def test_mount_frontend_spa_fallback(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from static_ui import mount_frontend
+
+    assert mount_frontend(FastAPI(), str(tmp_path / "nonexistent")) is False
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>dbt-factory-ui</body></html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("top-secret", encoding="utf-8")
+
+    test_app = FastAPI()
+
+    @test_app.get("/api/health")
+    def _health():
+        return {"ok": True}
+
+    assert mount_frontend(test_app, str(dist)) is True
+    client = TestClient(test_app)
+    assert client.get("/").status_code == 200
+    assert "dbt-factory-ui" in client.get("/").text
+    assert client.get("/assets/app.js").text == "console.log('ok');"
+    assert "dbt-factory-ui" in client.get("/tasks/abc123").text
+    assert client.get("/api/health").json() == {"ok": True}
+    assert client.get("/api/does-not-exist").status_code == 404
+    assert "top-secret" not in client.get("/../secret.txt").text
+
+
+def test_mcp_servers_uses_sys_executable(tmp_path):
+    import engine_config as EC
+
+    cfg = EC.mcp_servers(str(tmp_path))[EC.MCP_NAME]
+    assert cfg["command"] == sys.executable
+    assert os.path.dirname(sys.executable) in cfg["env"]["PATH"]
+
+
+def test_evals_api_read_and_start(tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    import main
+
+    evals_dir = tmp_path / "evals"
+    (evals_dir / "cases").mkdir(parents=True)
+    (evals_dir / "results").mkdir(parents=True)
+    (evals_dir / "cases" / "c1.yml").write_text("id: c1\nprompt: test\n", encoding="utf-8")
+    (evals_dir / "results" / "r1.json").write_text(
+        json.dumps({"run_id": "r1", "status": "done", "started": 1, "cases": []}), encoding="utf-8"
+    )
+    monkeypatch.setattr(main, "EVALS_DIR", str(evals_dir))
+
+    seen = {}
+
+    def fake_popen(cmd, **kw):
+        seen["cmd"] = cmd
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    client = TestClient(main.app)
+    assert client.get("/api/evals/cases").json() == [{"id": "c1", "prompt": "test"}]
+    assert [r["run_id"] for r in client.get("/api/evals/runs").json()] == ["r1"]
+    assert client.get("/api/evals/runs/r1").json()["run_id"] == "r1"
+    res = client.post("/api/evals/run", json={"engine": "mock", "cases": ["c1"], "label": "ci"})
+    assert res.status_code == 200 and "run_id" in res.json()
+    assert seen["cmd"][0] == sys.executable and "--case" in seen["cmd"]
 
 
 def test_layer_and_star_regex():

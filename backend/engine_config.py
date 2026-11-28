@@ -3,6 +3,7 @@ FACTORY_ENGINE=auto|mock|cli|sdk   FACTORY_MODEL=<model>   FACTORY_MAX_TURNS=40
 ANTHROPIC_BASE_URL (external gateway, e.g. LiteLLM), ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY."""
 
 import os
+import sys
 
 BACKEND = os.path.dirname(os.path.abspath(__file__))
 MCP_NAME = "dbt-factory-tools"
@@ -44,7 +45,7 @@ DISALLOWED_TOOLS = (
 
 
 def mcp_servers(worktree):
-    py = os.path.join(os.path.dirname(BACKEND), ".venv", "bin", "python")
+    py = sys.executable
     return {
         MCP_NAME: {
             "type": "stdio",
@@ -64,7 +65,8 @@ def write_mcp_config(worktree):
     import json
 
     path = os.path.join(worktree, ".factory", "mcp.json")
-    json.dump({"mcpServers": mcp_servers(worktree)}, open(path, "w"), indent=2)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"mcpServers": mcp_servers(worktree)}, fh, indent=2)
     return path
 
 
