@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -37,13 +38,14 @@ from factory_tools import review as REVIEW
 from factory_tools import warehouse as WH
 from factory_tools.gates import parse_waivers
 from prompts import system_prompt
+from static_ui import mount_frontend
 from style_api import style_caps
 from task_locks import tlock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WT_ROOT = os.path.realpath(os.environ.get("FACTORY_WORKTREES_DIR") or f"{ROOT}/worktrees")
 STATE = os.path.realpath(os.environ.get("FACTORY_STATE_DIR") or f"{ROOT}/state")
-VENV_BIN = f"{ROOT}/.venv/bin"
+VENV_BIN = os.path.dirname(sys.executable)
 CLAUDE = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 os.makedirs(WT_ROOT, exist_ok=True)
 os.makedirs(STATE, exist_ok=True)
@@ -67,13 +69,23 @@ TASKS: dict = {}
 
 
 def save(t):
-    json.dump({k: v for k, v in t.items() if k != "_lock"}, open(f"{STATE}/{t['id']}.json", "w"))
+    dst = f"{STATE}/{t['id']}.json"
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=f".{t['id']}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({k: v for k, v in t.items() if k != "_lock"}, fh)
+        os.replace(tmp, dst)
+    except Exception:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
 
 
 for f in os.listdir(STATE):
     if not f.endswith(".json") or f == os.path.basename(PROJECTS_FILE):
         continue
-    t = json.load(open(f"{STATE}/{f}"))
+    with open(f"{STATE}/{f}", encoding="utf-8") as fh:
+        t = json.load(fh)
     t.setdefault("turns", [{"prompt": t["prompt"], "status": t["status"]}])
     t.setdefault("cleaned", False)
     t.setdefault("engine", "mock" if t.get("mock") else "cli")
@@ -204,7 +216,7 @@ def run_task(t, prompt, followup=False):
             cmd = [sys.executable, f"{ROOT}/backend/mock.py", "followup" if followup else "first", prompt]
         elif eng == "sdk":
             cmd = [
-                f"{VENV_BIN}/python",
+                sys.executable,
                 f"{ROOT}/backend/sdk_runner.py",
                 prompt,
                 (t.get("session_id") or "") if followup else "",
@@ -361,18 +373,8 @@ def health():
 
 
 TASK_LIST_KEYS = [
-    "id",
-    "prompt",
-    "status",
-    "branch",
-    "created",
-    "mock",
-    "cleaned",
-    "engine",
-    "gate",
-    "project_id",
-    "project_name",
-    "mode",
+    *("id", "prompt", "status", "branch", "created", "mock"),
+    *("cleaned", "engine", "gate", "project_id", "project_name", "mode"),
 ]
 
 
@@ -536,16 +538,7 @@ def pr(tid: str):
         raise HTTPException(409, "task running or cleaned")
     sh(["git", "add", "-A", "--", ".", *EXCLUDE_PATHSPEC], wt)
     c = sh(
-        [
-            "git",
-            "-c",
-            "user.name=dbt-factory",
-            "-c",
-            "user.email=factory@localhost",
-            "commit",
-            "-F",
-            "-",
-        ],
+        ["git", "-c", "user.name=dbt-factory", "-c", "user.email=factory@localhost", "commit", "-F", "-"],
         wt,
         # user text goes through stdin, never argv; the PR title/body are filled from this message
         input=f"dbt-factory: {t['prompt'][:72]}\n\n{t.get('plan') or t['prompt']}\n",
@@ -557,17 +550,7 @@ def pr(tid: str):
         "pr_url": None,
     }
     if sh(["gh", "auth", "status"], wt).returncode == 0:
-        p = sh(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--head",
-                t["branch"],
-                "--fill-first",
-            ],
-            wt,
-        )
+        p = sh(["gh", "pr", "create", "--head", t["branch"], "--fill-first"], wt)
         out["pr_url"] = p.stdout.strip() or None
         out["gh"] = p.stderr[-500:]
     else:
@@ -808,7 +791,11 @@ def eval_cases():
 
     import yaml
 
-    return [yaml.safe_load(open(f)) for f in sorted(glob.glob(f"{EVALS_DIR}/cases/*.yml"))]
+    cases = []
+    for f in sorted(glob.glob(f"{EVALS_DIR}/cases/*.yml")):
+        with open(f, encoding="utf-8") as fh:
+            cases.append(yaml.safe_load(fh))
+    return cases
 
 
 @app.get("/api/evals/runs")
@@ -818,7 +805,8 @@ def eval_runs():
     out = []
     for f in glob.glob(f"{EVALS_DIR}/results/*.json"):
         try:
-            r = json.load(open(f))
+            with open(f, encoding="utf-8") as fh:
+                r = json.load(fh)
         except Exception:
             continue
         out.append(
@@ -837,7 +825,8 @@ def eval_run(run_id: str):
     p = runs.get(run_id)
     if not p:
         raise HTTPException(404)
-    return json.load(open(p))
+    with open(p, encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 class EvalIn(BaseModel):
@@ -857,17 +846,24 @@ def eval_start(body: EvalIn):
     if any(c not in known for c in body.cases or []):
         raise HTTPException(400, "unknown eval case")
     engine = {e: e for e in ENGINES}[body.engine]
-    cmd = [f"{VENV_BIN}/python", "-m", "evals", "run", "--engine", engine, "--run-id", rid]
+    cmd = [sys.executable, "-m", "evals", "run", "--engine", engine, "--run-id", rid]
     for c in body.cases or []:
         cmd += ["--case", known[c]]  # value taken from the allow-list, not from the request
-    log = open(f"{EVALS_DIR}/results/{rid}.log", "w")
-    EVAL_PROCS[rid] = subprocess.Popen(
-        cmd,
-        cwd=ROOT,
-        stdout=log,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        # free-text label travels via the environment, never argv
-        env={**os.environ, "PATH": f"{VENV_BIN}:{os.environ['PATH']}", "FACTORY_EVAL_LABEL": (body.label or "")[:200]},
-    )
+    with open(f"{EVALS_DIR}/results/{rid}.log", "w", encoding="utf-8") as log:
+        EVAL_PROCS[rid] = subprocess.Popen(
+            cmd,
+            cwd=ROOT,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            # free-text label travels via the environment, never argv
+            env={
+                **os.environ,
+                "PATH": f"{VENV_BIN}:{os.environ['PATH']}",
+                "FACTORY_EVAL_LABEL": (body.label or "")[:200],
+            },
+        )
     return {"run_id": rid}
+
+
+mount_frontend(app, os.path.join(ROOT, "frontend", "dist"))

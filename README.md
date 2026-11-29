@@ -6,11 +6,33 @@
 [![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-fe5196.svg)](https://conventionalcommits.org)
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://pre-commit.com)
 
-Droid-style "software factory" for analytics engineers: describe a dbt change, an agent works in its own git worktree, runs `dbt build`, and the UI streams plan / tool calls / diff / SQL / data preview.
+Droid-style "software factory" for analytics engineers: describe a dbt change, an agent works in an isolated git worktree against a private dev target, runs code + data Definition-of-Done gates, and streams plan, tool calls, diff, SQL, and warehouse previews to an analyst-first review UI.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["React + Vite UI<br/>(SSE stream · Review · Evals)"] <-->|"HTTP / SSE"| API["FastAPI Backend<br/>(worktrees · gates · review)"]
+    API -->|"mock | cli | sdk"| ENG["Agent Engine<br/>(Claude CLI / Agent SDK)"]
+    ENG <-->|"stdio MCP"| MCP["dbt-factory-tools<br/>(15 dbt + data tools)"]
+    ENG -->|"edits in git worktree"| WT["Isolated Git Worktree<br/>(branch factory/&lt;id&gt;)"]
+    MCP -->|"dbt show --inline<br/>(sqlglot read-only guard)"| WH["dbt Target<br/>(dev private · prod RO)"]
+    API -->|"post-turn DoD gates"| WH
+```
+
+## Showcase
+
+| Definition-of-Done Scorecard | Analyst Review View |
+| --- | --- |
+| ![Definition-of-Done gate scorecard](screenshots/gate-scorecard.png) | ![Analyst review view with risk and data compare](screenshots/review-analyst.png) |
+
+| MCP Data Profiling & Prod vs Dev Compare | Eval Run Comparison |
+| --- | --- |
+| ![MCP data profile and compare tool output](screenshots/tools-profile-compare.png) | ![Eval suite run comparison](screenshots/evals-compare.png) |
 
 ## Setup
 
-Requirements: Python 3.12 + [uv](https://docs.astral.sh/uv/), Node 20+, git. Optional: `gh` (PRs / review verdicts) and the `claude` CLI (live engines).
+Requirements: Python 3.11+ (3.12 default) + [uv](https://docs.astral.sh/uv/), Node 20+, git. Optional: `gh` (PRs / review verdicts) and the `claude` CLI (live engines).
 
 ```bash
 ./scripts/setup.sh       # .venv, frontend deps, clones jaffle_shop_duckdb into projects/ and builds its prod warehouse
@@ -28,13 +50,12 @@ dbt-factory works on any local git repo. The bundled `jaffle_shop` demo (set up 
 ./run.sh --project ~/code/analytics            # or: FACTORY_PROJECT=~/code/analytics ./run.sh
 ```
 
-You can also register more repos in the UI: on the new-session screen, use the project picker and click **Add repo**. Registered repos are
-saved in `state/projects.json` (paths must be under `$HOME`, the folder containing dbt-factory, or `FACTORY_ALLOWED_ROOTS`), the sidebar groups sessions by project, and each task records which project it ran against.
+You can also register more repos in the UI: on the new-session screen, use the project picker and click **Add repo**. Registered repos are saved in `state/projects.json` (paths must be under `$HOME`, the folder containing dbt-factory, or `FACTORY_ALLOWED_ROOTS`), the sidebar groups sessions by project, and each task records which project it ran against.
 
 **What gets detected** (`GET /api/projects` shows the result, including errors and warnings):
 
-| | |
-|---|---|
+| Aspect | Detection |
+| --- | --- |
 | dbt project | `dbt_project.yml` anywhere in the tree, so monorepos work (e.g. `analytics/dbt`). If there are several, set `dbt_project_dir`. |
 | profile | Searched in this order: `profiles_dir` from config, then the project's `profiles.yml`, then `$DBT_PROFILES_DIR`, then `~/.dbt/profiles.yml`. |
 | adapter | Taken from the profile output `type`: duckdb, databricks, snowflake, bigquery, postgres (others best effort). The SQL dialect follows. |
@@ -68,19 +89,18 @@ bootstrap: none                    # full = seed+run the base project into dev
 sql: { dialect: postgres, paths: [queries] } # plain-SQL repos
 ```
 
-The agent also loads `.claude/skills/*` and your SQL style config from the repo. Eval cases can name their target repo with
-`project: <path>` (the bundled cases use `projects/jaffle_shop`).
+The agent also loads `.claude/skills/*` and your SQL style config from the repo. Eval cases can name their target repo with `project: <path>` (the bundled cases use `projects/jaffle_shop`).
 
 ## Engines (`FACTORY_ENGINE=auto|mock|cli|sdk`)
 
 | engine | what runs | notes |
-|---|---|---|
+| --- | --- | --- |
 | `mock` | `backend/mock.py` | Replays a canned Claude-Code stream but really edits models and runs dbt. Default when no credentials. |
-| `cli`  | `claude -p ... --output-format stream-json --verbose` | Follow-ups use `--resume <session_id>`. |
-| `sdk`  | `backend/sdk_runner.py` (claude-agent-sdk `query()`) | Converts SDK messages to the same stream-json lines; `resume=` for follow-ups. |
+| `cli` | `claude -p ... --output-format stream-json --verbose` | Follow-ups use `--resume <session_id>`. |
+| `sdk` | `backend/sdk_runner.py` (claude-agent-sdk `query()`) | Converts SDK messages to the same stream-json lines; `resume=` for follow-ups. |
 
 `auto` = `cli` if credentials exist, else `mock`. The new-session composer has an engine selector, so each task can pick its own engine (it stays fixed for that task's follow-ups).
-Both live engines use the same system prompt (`backend/prompts.py`), tools `Read, Write, Edit, Glob, Grep, Bash(dbt:*), Bash(ls:*), Bash(cat:*)`, `acceptEdits`, cwd = task worktree, `FACTORY_MAX_TURNS` (40). Cancel kills the engine's process group.
+Both live engines use the same system prompt (`backend/prompts.py`), tools `Read, Write, Edit, Glob, Grep, Bash(dbt:*), Bash(ls:*), Skill, mcp__dbt-factory-tools`, `acceptEdits`, cwd = task worktree, `FACTORY_MAX_TURNS` (40). Cancel kills the engine's process group.
 
 Credentials (picked up by both live engines; `/api/health` reports `auth`):
 
@@ -102,10 +122,6 @@ ANTHROPIC_BASE_URL=https://your-gateway ANTHROPIC_AUTH_TOKEN=<token> \
 
 The gateway must expose the Anthropic Messages API (`/v1/messages`). Non-Claude models must be good at tool calling; quality varies.
 
-## Tests
-
-`.venv/bin/python -m pytest -q backend/tests` (SDK message → UI event normalization).
-
 ## API
 
 `POST /api/tasks {prompt, engine?}` · `GET /api/tasks[/{id}]` · `GET /api/tasks/{id}/events?since=N` (SSE) · `POST /api/tasks/{id}/messages {content}` · `POST /api/tasks/{id}/cancel` · `GET /api/tasks/{id}/diff` · `GET /api/tasks/{id}/preview` · `POST /api/tasks/{id}/pr` · `POST /api/tasks/{id}/cleanup[?delete_branch=true]` · `GET /api/health`
@@ -119,13 +135,11 @@ Local stdio MCP server, registered per task: the CLI gets `--mcp-config .factory
 
 ### No local data (hard rule)
 
-All data goes through the configured dbt target via `dbt show --inline` (`backend/factory_tools/warehouse.py`). SQL is built from dbt macros (`adapter.get_columns_in_relation`, `adapter.quote`, `dbt.type_string()`), so it stays adapter-agnostic. Each task profile has `dev` (the task's schema/db) and `prod` (baseline) targets. Ad-hoc SQL is parsed with sqlglot: one SELECT only; no DML/DDL, no jinja beyond `ref`/`source`, no file readers (`read_csv`, `'x.parquet'`, `parquet.\`path\``). The agent can't`Read`/`Edit` data files (csv/parquet/duckdb/seeds/…), and `cat/head/python/duckdb/…` are disallowed in Bash. The UI preview also uses `dbt show`.
+All data goes through the configured dbt target via `dbt show --inline` (`backend/factory_tools/warehouse.py`). SQL is built from dbt macros (`adapter.get_columns_in_relation`, `adapter.quote`, `dbt.type_string()`), so it stays adapter-agnostic. Each task profile has `dev` (the task's schema/db) and `prod` (baseline) targets. Ad-hoc SQL is parsed with sqlglot: one SELECT only; no DML/DDL, no jinja beyond `ref`/`source`, no file readers (`read_csv`, `'x.parquet'`, ``parquet.`path` ``). The agent can't `Read`/`Edit` data files (csv/parquet/duckdb/seeds/…), and `cat/head/python/duckdb/…` are disallowed in Bash. The UI preview also uses `dbt show`.
 
 ### Project skills
 
 Both engines load project settings and skills (`--setting-sources project` / `setting_sources=["project"]`, plus the `Skill` tool). The demo repo has `.claude/skills/dbt-model-conventions`. The UI composer chip "N skills · M mcp tools" lists the skills and MCP tools, taken from the engine's init event (or a static scan in mock mode).
-
-Tests: `.venv/bin/python -m pytest -q backend/tests` (~45 tests, ~3 min: SQL guard, every tool against a real worktree, MCP over stdio, SDK normalization).
 
 ## Definition of Done (gates)
 
@@ -150,7 +164,7 @@ Per-task **Review** mode (no keyboard nav): overall risk badge + look-first list
 .venv/bin/python -m evals run --engine mock --case monthly_revenue
 ```
 
-Six jaffle cases under `evals/cases/`. Scores: data 50% · code 25% · gates 25% (optional LLM judge 10% when `FACTORY_JUDGE=claude`). A case **passes** when every data assertion (incl. golden-query equivalence through the adapter) holds and code ≥ 75%. Results in `evals/results/<run_id>.json`. UI: sidebar **Evals** (runs list, per-case scorecards, compare two runs, "Run mock evals").
+Six jaffle cases under `evals/cases/`. Scores: data 50% · code 25% · gates 25% (optional LLM judge 10% when `FACTORY_JUDGE=claude`). A case **passes** when every data assertion (incl. golden-query equivalence through the adapter) holds and code ≥ 75%. Results in `evals/results/<run_id>.json` (sample: `evals/results/mock-final.json`). UI: sidebar **Evals** (runs list, per-case scorecards, compare two runs, "Run mock evals").
 
 ## Best practices
 
@@ -176,10 +190,12 @@ The team style is discovered per task, from that task's own project. The first h
 - **API:** `GET /api/style?project_id=…`, `PUT /api/style?project_id=… {sqlfluff?, guide?}` (default project when omitted) (an empty string removes the saved one).
 - **Examples:** `examples/.sqlfluff` and `examples/sql_style.md`. Try `FACTORY_SQL_STYLE=$PWD/examples ./run.sh`, then ask for "a summary by payment method". The mock writes sloppy SQL, the gate goes red, and "Send to droid" runs `sqlfluff fix` to bring it back to green.
 
-## Screenshots
+## Tests & CI
 
-`screenshots/` — `gate-scorecard.png`, `style-review-inline.png`, `style-settings.png`, `style-gate.png`, `review-analyst.png`, `review-verdict.png`, `evals-compare.png`, `tools-profile-compare.png`, … Sample eval result: `evals/results/mock-final.json`.
+```bash
+.venv/bin/python -m pytest -q backend/tests
+```
 
-## CI
+Covers the SQL read-only guard, every MCP tool against a real worktree, DoD gates (including non-waivable checks), review risk/impact/verdict API, atomic state persistence, SPA static serving, SQL style discovery, multi-project isolation, and SDK stream normalization.
 
-A multi-stage GitHub Actions pipeline covers hygiene, static analysis, complexity, security, tests, data/evals, frontend and container. See [docs/CI.md](docs/CI.md).
+A multi-stage GitHub Actions pipeline covers hygiene, static analysis, complexity, security, tests, data/evals, frontend, and container builds. See [docs/CI.md](docs/CI.md).

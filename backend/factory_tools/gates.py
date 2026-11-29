@@ -233,6 +233,9 @@ def _style_check(model, cwd, add):
         add("sql_style", "skip", str(ex)[:160])
 
 
+NON_WAIVABLE = {"dbt_compile", "dbt_build", "grain_unique"}
+
+
 def data_gates(model, grain=None, measures=None, dimensions=None, reference_sql=None, waivers=None, cwd=None, **kw):
     waivers = waivers or {}
     gate = Q.data_quality_gate(
@@ -241,7 +244,7 @@ def data_gates(model, grain=None, measures=None, dimensions=None, reference_sql=
     checks = []
     for c in gate["checks"]:
         c = dict(c, group="data")
-        if c["id"] in waivers and c["status"] == "fail":
+        if c["id"] in waivers and c["id"] not in NON_WAIVABLE and c["status"] == "fail":
             c["status"] = "waived"
             c["detail"] = f"WAIVED: {waivers[c['id']]} · was: {c['detail']}"
         checks.append(c)
@@ -277,4 +280,6 @@ WAIVER_RE = re.compile(r'<waiver\s+id=["\']([\w]+)["\']\s*>(.*?)</waiver>', re.S
 
 
 def parse_waivers(events_text: str) -> dict:
-    return {m.group(1): m.group(2).strip() for m in WAIVER_RE.finditer(events_text or "")}
+    return {
+        m.group(1): m.group(2).strip() for m in WAIVER_RE.finditer(events_text or "") if m.group(1) not in NON_WAIVABLE
+    }
