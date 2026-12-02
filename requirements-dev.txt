@@ -8,5 +8,5 @@ lizard==1.24.1
 bandit==1.9.4
 pip-audit==2.10.1
 pytest-cov==7.1.0
-diff-cover==10.6.0
+diff-cover==11.0.5
 pre-commit==4.7.0
